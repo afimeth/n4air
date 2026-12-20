@@ -6,28 +6,54 @@ pub mod decoder;
 
 #[cfg(target_os = "android")]
 mod app {
+    //! JNI side: `n4.air.N4Air` (Java) owns the service, activity and Wi-Fi locks;
+    //! Rust owns AirPlay, decoding and audio. The receiver runs inside a foreground
+    //! service, so it keeps advertising with no activity on screen.
     use super::{airplay, audio, decoder::{Decoder, DECODER}};
-    use android_activity::{AndroidApp, MainEvent, PollEvent, WindowManagerFlags};
-    use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
-    use std::sync::Mutex;
+    use jni::objects::{GlobalRef, JClass, JObject, JString};
+    use jni::JNIEnv;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     static W: AtomicI32 = AtomicI32::new(1920);
     static H: AtomicI32 = AtomicI32::new(1080);
     static WINDOW: Mutex<Option<ndk::native_window::NativeWindow>> = Mutex::new(None);
+    /// a show-video request was already sent for the current session
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static JAVA: OnceLock<(jni::JavaVM, GlobalRef)> = OnceLock::new();
 
-    fn rebuild_decoder() {
-        let win = WINDOW.lock().unwrap().clone();
+    /// Tell Java: 1 = mirroring video started (bring the activity up), 0 = session over.
+    fn notify(state: i32) {
+        let Some((vm, cls)) = JAVA.get() else { return };
+        if let Ok(mut env) = vm.attach_current_thread_permanently() {
+            let cls: &JClass = cls.as_obj().into();
+            if env.call_static_method(cls, "onMirror", "(I)V", &[state.into()]).is_err() {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+
+    fn new_decoder() {
         let mut slot = DECODER.lock().unwrap();
-        *slot = None; // drop old codec first (frees the surface)
-        if let Some(w) = win { *slot = Decoder::new(&w, W.load(Relaxed), H.load(Relaxed)); }
+        *slot = None; // drop old codec first
+        let win = WINDOW.lock().unwrap();
+        *slot = Decoder::new(win.as_ref(), W.load(Relaxed), H.load(Relaxed));
     }
 
     struct Sink;
     impl airplay::Sink for Sink {
         fn video(&self, data: &[u8], _n: i32, is_h265: bool, _t: u64) {
             if is_h265 { return; } // only H.264 advertised
-            if let Some(d) = DECODER.lock().unwrap().as_ref() { d.feed(data) }
+            let mut slot = DECODER.lock().unwrap();
+            if slot.is_none() {
+                drop(slot);
+                new_decoder();
+                slot = DECODER.lock().unwrap();
+            }
+            if let Some(d) = slot.as_ref() { d.feed(data) }
+            drop(slot);
+            if WINDOW.lock().unwrap().is_none() && !ASKED.swap(true, Relaxed) { notify(1) }
         }
         fn audio(&self, data: &[u8], ct: u8, _t: u64) { audio::packet(data, ct) }
         fn volume(&self, db: f32) { audio::set_volume_db(db) }
@@ -35,126 +61,72 @@ mod app {
             if (w, h) != (W.load(Relaxed), H.load(Relaxed)) && w > 0 && h > 0 {
                 W.store(w, Relaxed);
                 H.store(h, Relaxed);
-                rebuild_decoder();
+                if DECODER.lock().unwrap().is_some() { new_decoder() }
             }
         }
         fn conn(&self, ev: i32) {
             match ev {
                 4 => if let Some(d) = DECODER.lock().unwrap().as_ref() { d.flush() },
                 5 => audio::flush(),
-                2 | 3 => { audio::stop(); rebuild_decoder() } // fresh codecs for the next session
+                2 | 3 => {
+                    audio::stop();
+                    *DECODER.lock().unwrap() = None; // fresh codec for the next session
+                    if ASKED.swap(false, Relaxed) { notify(0) }
+                }
                 _ => {}
             }
         }
     }
     static SINK: Sink = Sink;
 
-    /// Wi-Fi drivers drop multicast for apps that do not hold a MulticastLock.
-    fn multicast_lock() -> Result<(), jni::errors::Error> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
-        let mut env = vm.attach_current_thread_permanently()?;
-        let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let name = env.new_string("wifi")?;
-        let wifi = env.call_method(&activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
-                                   &[(&name).into()])?.l()?;
-        let tag = env.new_string("n4air")?;
-        let lock = env.call_method(&wifi, "createMulticastLock",
-                                   "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;",
-                                   &[(&tag).into()])?.l()?;
-        env.call_method(&lock, "setReferenceCounted", "(Z)V", &[false.into()])?;
-        env.call_method(&lock, "acquire", "()V", &[])?;
-        std::mem::forget(env.new_global_ref(&lock)?); // keep it held for the process lifetime
-        Ok(())
-    }
-
-    /// Consume every pending input event; let the system keep BACK/HOME etc.
-    fn drain_input(app: &AndroidApp) {
-        use android_activity::input::{InputEvent, Keycode};
-        use android_activity::InputStatus;
-        if let Ok(mut it) = app.input_events_iter() {
-            while it.next(|ev| match ev {
-                InputEvent::KeyEvent(k) if k.key_code() == Keycode::Back => InputStatus::Unhandled,
-                InputEvent::KeyEvent(_) => InputStatus::Unhandled,
-                _ => InputStatus::Handled,
-            }) {}
-        }
-    }
-
-    /// Keep the Wi-Fi radio out of power save while we run: otherwise the AP buffers
-    /// our packets and delivers them in ~100 ms bursts at each beacon (measured).
-    fn wifi_low_latency_lock() -> Result<(), jni::errors::Error> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
-        let mut env = vm.attach_current_thread_permanently()?;
-        let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let name = env.new_string("wifi")?;
-        let wifi = env.call_method(&activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
-                                   &[(&name).into()])?.l()?;
-        let tag = env.new_string("n4air-lowlatency")?;
-        const WIFI_MODE_FULL_LOW_LATENCY: i32 = 4;
-        let lock = env.call_method(&wifi, "createWifiLock",
-                                   "(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;",
-                                   &[WIFI_MODE_FULL_LOW_LATENCY.into(), (&tag).into()])?.l()?;
-        env.call_method(&lock, "setReferenceCounted", "(Z)V", &[false.into()])?;
-        env.call_method(&lock, "acquire", "()V", &[])?;
-        std::mem::forget(env.new_global_ref(&lock)?);
-        Ok(())
-    }
-
+    /// N4Air.start(String dir, String name): start advertising (once per process).
     #[no_mangle]
-    fn android_main(app: AndroidApp) {
+    pub extern "system" fn Java_n4_air_N4Air_start(mut env: JNIEnv, cls: JClass, dir: JString, name: JString) {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Relaxed) { return }
         android_logger::init_once(android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info).with_tag("n4air"));
-        app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON | WindowManagerFlags::FULLSCREEN,
-                             WindowManagerFlags::empty());
-        if let Err(e) = multicast_lock() { log::warn!("multicast lock: {e:?}") }
-        match wifi_low_latency_lock() {
-            Ok(()) => log::info!("wifi: low-latency lock held"),
-            Err(e) => log::warn!("wifi low-latency lock: {e:?}"),
-        }
-        let dir = app.internal_data_path().map(|p| p.display().to_string())
-            .unwrap_or_else(|| "/data/data/n4.air/files".into());
-        let name = airplay::device_name();
+        if let (Ok(vm), Ok(g)) = (env.get_java_vm(), env.new_global_ref(&cls)) { let _ = JAVA.set((vm, g)); }
+        let dir: String = env.get_string(&dir).map(Into::into).unwrap_or_else(|_| "/data/data/n4.air/files".into());
+        let mut name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
+        if name.is_empty() { name = airplay::device_name() }
         match airplay::start(&name, &dir, &SINK) {
             Ok(port) => log::info!("advertising '{name}' on port {port}"),
             Err(rc) => log::error!("n4_start failed: {rc}"),
         }
-        let mut quit = false;
+        std::thread::Builder::new().name("n4air-stats".into()).spawn(stats_loop).ok();
+    }
+
+    /// N4Air.setSurface(Surface or null): the activity's video surface came or went.
+    #[no_mangle]
+    pub extern "system" fn Java_n4_air_N4Air_setSurface(env: JNIEnv, _cls: JClass, surface: JObject) {
+        let win = if surface.is_null() { None }
+                  else { unsafe { ndk::native_window::NativeWindow::from_surface(env.get_raw().cast(), surface.as_raw().cast()) } };
+        let dec = DECODER.lock().unwrap(); // lock order everywhere: DECODER, then WINDOW
+        let mut slot = WINDOW.lock().unwrap();
+        if let Some(d) = dec.as_ref() { d.attach(win.as_ref()) }
+        *slot = win;
+    }
+
+    /// Status line every 5 s while video or audio flows.
+    fn stats_loop() {
         let mut last = (0u64, 0u64, 0u64);
-        let mut tick = std::time::Instant::now();
-        while !quit {
-            app.poll_events(Some(Duration::from_secs(2)), |ev| match ev {
-                PollEvent::Main(MainEvent::InitWindow { .. }) => {
-                    *WINDOW.lock().unwrap() = app.native_window();
-                    rebuild_decoder();
-                }
-                PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                    *DECODER.lock().unwrap() = None;
-                    *WINDOW.lock().unwrap() = None;
-                }
-                PollEvent::Main(MainEvent::Destroy) => quit = true,
-                PollEvent::Main(MainEvent::InputAvailable) => drain_input(&app),
-                _ => {}
+        loop {
+            let t = std::time::Instant::now();
+            std::thread::sleep(Duration::from_secs(5));
+            let secs = t.elapsed().as_secs_f32();
+            let v = DECODER.lock().unwrap().as_ref().map(|d| {
+                use std::sync::atomic::Ordering::Relaxed as R;
+                (d.stats.fed.load(R), d.stats.rendered.load(R), d.stats.dropped.load(R))
             });
-            drain_input(&app); // NativeActivity must consume input or Android raises an ANR
-            // Status line every 5 s (time-based; the poll loop wakes on every input event).
-            if tick.elapsed() >= Duration::from_secs(5) {
-                let secs = tick.elapsed().as_secs_f32();
-                tick = std::time::Instant::now();
-                if let Some(d) = DECODER.lock().unwrap().as_ref() {
-                    use std::sync::atomic::Ordering::Relaxed as R;
-                    let now = (d.stats.fed.load(R), d.stats.rendered.load(R), d.stats.dropped.load(R));
-                    if now != last {
-                        let (pk, gi, dr, go) = audio::take_probe();
-                        let a = audio::stats().map(|(ms, u, t)| format!(
-                            " | audio ring {ms} ms, underruns {u}, trims {t} | in {:.0} pkt/s maxgap {gi} ms, in-drops {dr}, out maxgap {go} ms, lost-skipped {}",
-                            pk as f32 / secs, audio::holes_skipped())).unwrap_or_default();
-                        log::info!("video {:.1} fps, dropped {}{a}", (now.1 - last.1) as f32 / secs, now.2 - last.2);
-                        last = now;
-                    }
-                }
-            }
+            let (pk, gi, dr, go) = audio::take_probe();
+            if v.is_none() && pk == 0 { last = (0, 0, 0); continue }
+            let now = v.unwrap_or(last);
+            let a = audio::stats().map(|(ms, u, t)| format!(
+                " | audio ring {ms} ms, underruns {u}, trims {t} | in {:.0} pkt/s maxgap {gi} ms, in-drops {dr}, out maxgap {go} ms, lost-skipped {}",
+                pk as f32 / secs, audio::holes_skipped())).unwrap_or_default();
+            log::info!("video {:.1} fps, dropped {}{a}", now.1.saturating_sub(last.1) as f32 / secs, now.2.saturating_sub(last.2));
+            last = now;
         }
     }
 }

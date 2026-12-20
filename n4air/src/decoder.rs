@@ -1,8 +1,12 @@
 //! Low-latency H.264 -> Surface decoder on AMediaCodec.
 //! Input is fed straight from UxPlay's network thread (Annex-B, SPS/PPS in-band);
 //! a separate thread renders every output buffer the moment it is ready.
+//! The codec lives for the whole mirroring session: with no window on screen it decodes into
+//! an off-screen ImageReader (frames discarded), and `attach` swaps in the real window without
+//! waiting for a new keyframe.
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult,
                               MediaCodec, MediaCodecDirection, MediaFormat};
+use ndk::media::image_reader::{ImageFormat, ImageReader};
 use ndk::native_window::NativeWindow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -14,8 +18,14 @@ struct Codec(MediaCodec);
 unsafe impl Send for Codec {}
 unsafe impl Sync for Codec {}
 
+struct Reader(ImageReader, NativeWindow);
+unsafe impl Send for Reader {}
+unsafe impl Sync for Reader {}
+
 pub struct Decoder {
     codec: Arc<Codec>,
+    sink: Reader,
+    show: Arc<AtomicBool>,
     run: Arc<AtomicBool>,
     out: Option<std::thread::JoinHandle<()>>,
     t0: Instant,
@@ -23,7 +33,9 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(window: &NativeWindow, w: i32, h: i32) -> Option<Decoder> {
+    pub fn new(window: Option<&NativeWindow>, w: i32, h: i32) -> Option<Decoder> {
+        let reader = ImageReader::new(w, h, ImageFormat::PRIVATE, 2).map_err(|e| log::error!("image reader: {e:?}")).ok()?;
+        let off = reader.window().ok()?;
         let codec = MediaCodec::from_decoder_type("video/avc")?;
         let mut f = MediaFormat::new();
         f.set_str("mime", "video/avc");
@@ -34,7 +46,7 @@ impl Decoder {
         f.set_i32("operating-rate", 60);
         f.set_i32("vendor.low-latency.enable", 1); // Amlogic/Qualcomm style hint, ignored if unknown
         f.set_i32("max-input-size", 2 * 1024 * 1024);
-        if let Err(e) = codec.configure(&f, Some(window), MediaCodecDirection::Decoder) {
+        if let Err(e) = codec.configure(&f, Some(window.unwrap_or(&off)), MediaCodecDirection::Decoder) {
             log::error!("codec configure: {e:?}");
             return None;
         }
@@ -42,6 +54,8 @@ impl Decoder {
         log::info!("decoder started {w}x{h}");
         let codec = Arc::new(Codec(codec));
         let run = Arc::new(AtomicBool::new(true));
+        let show = Arc::new(AtomicBool::new(window.is_some()));
+        let sh = show.clone();
         let stats = Arc::new(Stats { fed: 0.into(), dropped: 0.into(), rendered: 0.into() });
         let (c, r, s) = (codec.clone(), run.clone(), stats.clone());
         let out = std::thread::Builder::new().name("n4air-out".into()).spawn(move || {
@@ -49,7 +63,7 @@ impl Decoder {
                 match c.0.dequeue_output_buffer(Duration::from_millis(10)) {
                     Ok(DequeuedOutputBufferInfoResult::Buffer(b)) => {
                         // Render now; no presentation-time pacing (that is where receivers add lag).
-                        let _ = c.0.release_output_buffer(b, true);
+                        let _ = c.0.release_output_buffer(b, sh.load(Relaxed));
                         s.rendered.fetch_add(1, Relaxed);
                     }
                     Ok(DequeuedOutputBufferInfoResult::OutputFormatChanged) => {
@@ -60,7 +74,7 @@ impl Decoder {
                 }
             }
         }).ok();
-        Some(Decoder { codec, run, out, t0: Instant::now(), stats })
+        Some(Decoder { codec, sink: Reader(reader, off), show, run, out, t0: Instant::now(), stats })
     }
 
     /// Feed one access unit. Never blocks the network thread for long: if the codec
@@ -89,6 +103,15 @@ impl Decoder {
     }
 
     pub fn flush(&self) { let _ = self.codec.0.flush(); }
+
+    /// Show frames on `window` (Some) or decode off-screen (None).
+    pub fn attach(&self, window: Option<&NativeWindow>) {
+        let target = window.unwrap_or(&self.sink.1);
+        match self.codec.0.set_output_surface(target) {
+            Ok(()) => { self.show.store(window.is_some(), Relaxed); log::info!("output -> {}", if window.is_some() { "screen" } else { "off-screen" }) }
+            Err(e) => log::warn!("set_output_surface: {e:?}"),
+        }
+    }
 }
 
 impl Drop for Decoder {
@@ -100,5 +123,5 @@ impl Drop for Decoder {
     }
 }
 
-/// Shared slot: the activity installs/removes the decoder as the window comes and goes.
+/// Shared slot: one decoder per mirroring session.
 pub static DECODER: Mutex<Option<Decoder>> = Mutex::new(None);

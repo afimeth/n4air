@@ -4,10 +4,11 @@ Native, low-latency **AirPlay screen-mirroring receiver for Android TV boxes**, 
 
 Your Mac (or iPhone/iPad) sees the box as an AirPlay display: *Control Center → Screen Mirroring → <your box>*.
 
-- **Rust app, no Java/Kotlin.** A `NativeActivity` APK of about 4 MB, with UxPlay's C protocol library linked in statically.
+- **Rust core.** About 4 MB APK. UxPlay's C protocol library is linked in statically; the Java layer is just the Android shell.
 - **Hardware H.264** through `AMediaCodec` with low-latency flags. A frame is rendered as soon as it is decoded, without vsync pacing or a frame queue.
 - **AAudio low-latency output** (MMAP when the device allows it). Audio comes in as AAC-ELD when mirroring or ALAC for audio-only. A small resampler in Rust converts 44.1 kHz to the device's native 48 kHz.
 - **Jitter buffer sized for real Wi-Fi.** Many laptops' Wi-Fi radios nap for up to about 100 ms. n4air holds about 110 ms of audio so those naps are not heard. A missing packet is skipped after 20 ms instead of stalling the stream until it is resent.
+- **Background service.** The receiver lives in a foreground service. The Java layer is about 150 lines for the service, the activity and the boot receiver; everything else is Rust. The decoder keeps running off-screen and switches to the screen when it appears, without waiting for a keyframe.
 - **Small footprint.** On a 4-core Amlogic box mirroring 1080p60: about 12 MB PSS and about 0.6 of one core.
 
 ## Requirements
@@ -24,7 +25,9 @@ Download `n4air.apk` from [Releases](../../releases) and run:
 adb install n4air.apk
 ```
 
-Then open **n4air** from the launcher (it is also listed in the Leanback launcher) and leave it open.
+Open **n4air** once from the launcher. From then on it runs as a background service: it starts at boot, keeps advertising with any app on screen, and brings the video up by itself when you start mirroring. Audio-only AirPlay plays without opening the screen at all.
+
+So the video screen can open by itself from the background, allow *Display over other apps* for n4air. If your TV's settings do not have that option, run `adb shell appops set n4.air SYSTEM_ALERT_WINDOW allow`.
 The box appears as its model name. To set your own name, use `N4AIR_NAME`, or build with a different default in `airplay::device_name()`.
 
 ## Build
@@ -46,14 +49,16 @@ ANDROID_HOME=/path/to/sdk ./build.sh       # -> out/n4air.apk
 
 | Path | What |
 |---|---|
-| `n4air/src/lib.rs` | Android entry, event loop, Wi-Fi multicast and low-latency locks (JNI), status log |
+| `n4air/java/n4/air/` | Android shell: foreground service (Wi-Fi multicast and low-latency locks), video activity, boot receiver |
+| `n4air/src/lib.rs` | JNI entry points, session handling (brings video up or down), status log |
 | `n4air/src/airplay.rs` | FFI to the C glue, mDNS name and interface |
 | `n4air/src/decoder.rs` | MediaCodec H.264 video path |
 | `n4air/src/audio.rs` | AAC-ELD (MediaCodec) and ALAC decoding, AAudio output, jitter ring, resampler |
 | `n4air/glue/` | Thin C layer over UxPlay's `raop` API |
 | `native/` | CMake build of UxPlay `lib/` for Android, plus patched files (`*.patch` shows each diff) |
 | `tools/edid2icc.py` | Makes an ICC display profile from the TV or monitor's EDID (see below) |
-| `extras/magisk/` | Optional boot scripts for rooted boxes: autostart, Wi-Fi low-latency mode |
+| `extras/magisk/` | Optional boot script for rooted boxes: system-wide Wi-Fi low-latency mode |
+| `tools/make_art.py` | Renders the launcher banner and icon |
 
 ### UxPlay patches
 
