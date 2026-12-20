@@ -21,6 +21,8 @@ mod app {
     static WINDOW: Mutex<Option<ndk::native_window::NativeWindow>> = Mutex::new(None);
     /// a show-video request was already sent for the current session
     static ASKED: AtomicBool = AtomicBool::new(false);
+    /// video access units received from the sender (to tell "sender stopped" from "decoder stuck")
+    static RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static JAVA: OnceLock<(jni::JavaVM, GlobalRef)> = OnceLock::new();
 
     /// Tell Java: 1 = mirroring video started (bring the activity up), 0 = session over.
@@ -34,26 +36,53 @@ mod app {
         }
     }
 
-    fn new_decoder() {
-        let mut slot = DECODER.lock().unwrap();
+    /// Frames since the last keyframe while no window is up: replayed into the decoder
+    /// when the screen appears, so it never has to wait for the sender's next keyframe.
+    /// (Switching a running Amlogic codec between surfaces froze the picture: we never do that.)
+    static PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    const PENDING_MAX_BYTES: usize = 48 << 20;
+
+    /// Annex-B access unit starts a decodable point (SPS or IDR slice)?
+    fn is_key(data: &[u8]) -> bool {
+        let mut i = 0;
+        while i + 3 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                let t = data[i + 3] & 0x1f;
+                if t == 7 || t == 5 { return true }
+                if t == 1 { return false }
+                i += 3;
+            } else { i += 1 }
+        }
+        false
+    }
+
+    /// (Re)create the decoder on the current window and replay pending frames. Caller holds DECODER.
+    fn open_decoder(slot: &mut Option<Decoder>, win: Option<&ndk::native_window::NativeWindow>) {
         *slot = None; // drop old codec first
-        let win = WINDOW.lock().unwrap();
-        *slot = Decoder::new(win.as_ref(), W.load(Relaxed), H.load(Relaxed));
+        let Some(w) = win else { return };
+        *slot = Decoder::new(w, W.load(Relaxed), H.load(Relaxed));
+        if let Some(d) = slot.as_ref() {
+            let q = std::mem::take(&mut *PENDING.lock().unwrap());
+            if !q.is_empty() { log::info!("replaying {} frames since keyframe", q.len()) }
+            for f in &q { d.feed(f) }
+        }
     }
 
     struct Sink;
     impl airplay::Sink for Sink {
         fn video(&self, data: &[u8], _n: i32, is_h265: bool, _t: u64) {
             if is_h265 { return; } // only H.264 advertised
-            let mut slot = DECODER.lock().unwrap();
-            if slot.is_none() {
-                drop(slot);
-                new_decoder();
-                slot = DECODER.lock().unwrap();
-            }
-            if let Some(d) = slot.as_ref() { d.feed(data) }
+            RX.fetch_add(1, Relaxed);
+            let slot = DECODER.lock().unwrap();
+            if let Some(d) = slot.as_ref() { d.feed(data); return }
             drop(slot);
-            if WINDOW.lock().unwrap().is_none() && !ASKED.swap(true, Relaxed) { notify(1) }
+            {
+                let mut q = PENDING.lock().unwrap();
+                if is_key(data) { q.clear() }
+                let bytes: usize = q.iter().map(|f| f.len()).sum();
+                if (!q.is_empty() || is_key(data)) && bytes + data.len() <= PENDING_MAX_BYTES { q.push(data.to_vec()) }
+            }
+            if !ASKED.swap(true, Relaxed) { notify(1) }
         }
         fn audio(&self, data: &[u8], ct: u8, _t: u64) { audio::packet(data, ct) }
         fn volume(&self, db: f32) { audio::set_volume_db(db) }
@@ -61,7 +90,8 @@ mod app {
             if (w, h) != (W.load(Relaxed), H.load(Relaxed)) && w > 0 && h > 0 {
                 W.store(w, Relaxed);
                 H.store(h, Relaxed);
-                if DECODER.lock().unwrap().is_some() { new_decoder() }
+                let mut slot = DECODER.lock().unwrap();
+                if slot.is_some() { let win = WINDOW.lock().unwrap(); open_decoder(&mut slot, win.as_ref()) }
             }
         }
         fn conn(&self, ev: i32) {
@@ -71,7 +101,9 @@ mod app {
                 2 | 3 => {
                     audio::stop();
                     *DECODER.lock().unwrap() = None; // fresh codec for the next session
-                    if ASKED.swap(false, Relaxed) { notify(0) }
+                    PENDING.lock().unwrap().clear();
+                    ASKED.store(false, Relaxed);
+                    notify(0); // close the video screen; the next session starts off-screen
                 }
                 _ => {}
             }
@@ -102,15 +134,17 @@ mod app {
     pub extern "system" fn Java_n4_air_N4Air_setSurface(env: JNIEnv, _cls: JClass, surface: JObject) {
         let win = if surface.is_null() { None }
                   else { unsafe { ndk::native_window::NativeWindow::from_surface(env.get_raw().cast(), surface.as_raw().cast()) } };
-        let dec = DECODER.lock().unwrap(); // lock order everywhere: DECODER, then WINDOW
+        let mut dec = DECODER.lock().unwrap(); // lock order everywhere: DECODER, then WINDOW
         let mut slot = WINDOW.lock().unwrap();
-        if let Some(d) = dec.as_ref() { d.attach(win.as_ref()) }
+        let same = matches!((slot.as_ref(), win.as_ref()), (Some(a), Some(b)) if a.ptr() == b.ptr());
         *slot = win;
+        if !(same && dec.is_some()) { open_decoder(&mut dec, slot.as_ref()) }
     }
 
     /// Status line every 5 s while video or audio flows.
     fn stats_loop() {
         let mut last = (0u64, 0u64, 0u64);
+        let mut last_rx = 0u64;
         loop {
             let t = std::time::Instant::now();
             std::thread::sleep(Duration::from_secs(5));
@@ -125,7 +159,10 @@ mod app {
             let a = audio::stats().map(|(ms, u, t)| format!(
                 " | audio ring {ms} ms, underruns {u}, trims {t} | in {:.0} pkt/s maxgap {gi} ms, in-drops {dr}, out maxgap {go} ms, lost-skipped {}",
                 pk as f32 / secs, audio::holes_skipped())).unwrap_or_default();
-            log::info!("video {:.1} fps, dropped {}{a}", now.1.saturating_sub(last.1) as f32 / secs, now.2.saturating_sub(last.2));
+            let rx = RX.load(Relaxed);
+            log::info!("video rx {:.1}/s, shown {:.1} fps, dropped {}{a}", rx.saturating_sub(last_rx) as f32 / secs,
+                       now.1.saturating_sub(last.1) as f32 / secs, now.2.saturating_sub(last.2));
+            last_rx = rx;
             last = now;
         }
     }

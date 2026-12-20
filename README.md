@@ -8,7 +8,7 @@ Your Mac (or iPhone/iPad) sees the box as an AirPlay display: *Control Center â†
 - **Hardware H.264** through `AMediaCodec` with low-latency flags. A frame is rendered as soon as it is decoded, without vsync pacing or a frame queue.
 - **AAudio low-latency output** (MMAP when the device allows it). Audio comes in as AAC-ELD when mirroring or ALAC for audio-only. A small resampler in Rust converts 44.1 kHz to the device's native 48 kHz.
 - **Jitter buffer sized for real Wi-Fi.** Many laptops' Wi-Fi radios nap for up to about 100 ms. n4air holds about 110 ms of audio so those naps are not heard. A missing packet is skipped after 20 ms instead of stalling the stream until it is resent.
-- **Background service.** The receiver lives in a foreground service. The Java layer is about 150 lines for the service, the activity and the boot receiver; everything else is Rust. The decoder keeps running off-screen and switches to the screen when it appears, without waiting for a keyframe.
+- **Background service.** The receiver lives in a foreground service. The Java layer is about 150 lines for the service, the activity and the boot receiver; everything else is Rust. Until the screen is up, frames since the last keyframe are queued and replayed into a fresh decoder, so the picture starts at once without waiting for a new keyframe. (Moving a running Amlogic codec between surfaces froze the picture, so n4air never does that.)
 - **Small footprint.** On a 4-core Amlogic box mirroring 1080p60: about 12 MB PSS and about 0.6 of one core.
 
 ## Requirements
