@@ -1,0 +1,55 @@
+--- ../../UxPlay/lib/raop_buffer.c	2026-12-20 22:44:10.304551483 +0300
++++ patched/raop_buffer.c	2026-12-20 23:50:28.016774063 +0300
+@@ -229,6 +229,29 @@
+     return 1;
+ }
+ 
++/* n4air: bounded wait for a missing head packet. Upstream waits for the resend (or until
++ * 256 packets ~2.8 s are queued); on Wi-Fi that stalls audio ~100 ms per lost packet and
++ * then releases a burst. Skip the hole after N4_AUDIO_MAXWAIT_MS (default 20) instead;
++ * the AAC-ELD decoder conceals a single missing frame. */
++#include <time.h>
++static uint64_t n4_now_ms(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++static int n4_maxwait_ms(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("N4_AUDIO_MAXWAIT_MS");
++        v = (e && *e) ? atoi(e) : 20;
++        if (v < 0) v = 0;
++    }
++    return v;
++}
++static uint64_t n4_hole_since;          /* 0 = head is not missing */
++static unsigned short n4_hole_seq;
++unsigned long n4_audio_holes_skipped;   /* read from Rust for the status line */
++
+ void *
+ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *rtp_timestamp, unsigned short *seqnum, int no_resend) {
+     assert(raop_buffer);
+@@ -248,11 +271,20 @@
+     } else if (!entry->filled) {
+         /* Check how much we have space left in the buffer */
+         if (entry_count < RAOP_BUFFER_LENGTH) {
+-            /* Return nothing and hope resend gets on time */
+-            return NULL;
++            uint64_t now = n4_now_ms();
++            if (!n4_hole_since || n4_hole_seq != raop_buffer->first_seqnum) {
++                n4_hole_since = now;
++                n4_hole_seq = raop_buffer->first_seqnum;
++            }
++            if (now - n4_hole_since < (uint64_t) n4_maxwait_ms()) {
++                /* Return nothing and hope resend gets on time */
++                return NULL;
++            }
++            n4_audio_holes_skipped++;   /* give up on this one; fall through and skip it */
+         }
+         /* Risk of buffer overrun, return empty buffer */
+     }
++    n4_hole_since = 0;
+ 
+     /* Update buffer and validate entry */
+     raop_buffer->first_seqnum += 1;

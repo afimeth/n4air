@@ -1,0 +1,14 @@
+--- ../../UxPlay/lib/httpd.c	2026-12-20 22:44:10.302346224 +0300
++++ patched/httpd.c	2026-12-20 23:29:41.637803983 +0300
+@@ -434,6 +434,11 @@
+             continue;
+         } else if (nfds_set == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++#ifdef EINTR
++            /* n4air: inside an Android app process ART delivers signals; a
++               signal-interrupted select() must not kill the httpd thread. */
++            if (sock_err == EINTR) continue;
++#endif
+             logger_log(httpd->logger, LOGGER_ERR,
+                        "httpd error in select: %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+             break;

@@ -1,0 +1,22 @@
+--- ../../UxPlay/lib/mdnsd/dnssd_mdnsd.c	2026-12-20 22:44:10.303508201 +0300
++++ patched/dnssd_mdnsd.c	2026-12-20 23:11:45.402822685 +0300
+@@ -16,6 +16,7 @@
+  * includes added code authored by kgbook, 2026
+  */
+ 
++#include <stdlib.h>
+ #include <assert.h>
+ #include <ctype.h>
+ #include <stdio.h>
+@@ -63,7 +64,10 @@
+ {
+     char host[128];
+ 
+-    if (gethostname(host, sizeof(host)) || !host[0]) {
++    const char *n4host = getenv("N4_MDNS_HOST"); /* n4air: Android reports "localhost" */
++    if (n4host && *n4host) {
++        snprintf(host, sizeof(host), "%s", n4host);
++    } else if (gethostname(host, sizeof(host)) || !host[0]) {
+         snprintf(host, sizeof(host), "UxPlay");
+     }
+     host[sizeof(host) - 1] = '\0';

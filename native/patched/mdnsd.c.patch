@@ -1,0 +1,26 @@
+--- ../../UxPlay/lib/mdnsd/mdnsd.c	2026-12-20 22:44:10.303508201 +0300
++++ patched/mdnsd.c	2026-12-20 23:11:38.908159248 +0300
+@@ -347,6 +347,23 @@
+ 
+ static uint32_t mdns_get_default_ipv4(void)
+ {
++    /* n4air: Android policy routing sends 224.0.0.251 via a VPN tun interface;
++       let N4_MDNS_IFACE pick the LAN interface explicitly. */
++    {
++        const char *want = getenv("N4_MDNS_IFACE");
++        struct ifaddrs *ifs = NULL, *i;
++        uint32_t found = 0;
++        if (want && *want && getifaddrs(&ifs) == 0) {
++            for (i = ifs; i; i = i->ifa_next) {
++                if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, want)) {
++                    found = ((struct sockaddr_in *) i->ifa_addr)->sin_addr.s_addr;
++                    break;
++                }
++            }
++            freeifaddrs(ifs);
++            if (found) return found;
++        }
++    }
+     uint32_t addr = 0;
+ #ifdef _WIN32
+     ULONG buflen = 15000;

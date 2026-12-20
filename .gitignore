@@ -1,0 +1,7 @@
+target/
+out/
+build/
+deps/
+third_party/
+*.keystore
+n4air/.cargo/

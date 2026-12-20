@@ -1,0 +1,33 @@
+[package]
+name = "n4air"
+version = "0.2.0"
+edition = "2021"
+description = "Native low-latency AirPlay mirroring receiver for Android TV (Rust over UxPlay protocol lib)"
+
+[lib]
+name = "n4air"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "n4air"
+path = "src/main.rs"
+
+[dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", features = ["media", "audio", "api-level-30"] }
+alac = "0.5"
+ndk-context = "0.1"
+jni = "0.21"
+log = "0.4"
+android_logger = "0.14"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

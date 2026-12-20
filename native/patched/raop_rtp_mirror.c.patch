@@ -1,0 +1,12 @@
+--- ../../UxPlay/lib/raop_rtp_mirror.c	2026-12-20 22:44:10.304551483 +0300
++++ patched/raop_rtp_mirror.c	2026-12-20 23:30:02.322501472 +0300
+@@ -233,6 +233,9 @@
+             continue;
+         } else if (ret == -1) {
+             int sock_err = SOCKET_GET_ERROR();
++#ifdef EINTR
++            if (sock_err == EINTR) continue; /* n4air: signal-interrupted select is not fatal */
++#endif
+             logger_log(raop_rtp_mirror->logger, LOGGER_ERR,
+                        "raop_rtp_mirror error in select %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
+             break;
