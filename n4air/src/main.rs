@@ -25,7 +25,7 @@ fn main() {
     log::set_logger(&Stdout).map(|()| log::set_max_level(log::LevelFilter::Info)).ok();
     let name = std::env::args().nth(1).unwrap_or_else(airplay::device_name);
     let dir = std::env::var("N4AIR_DIR").unwrap_or_else(|_| "/data/local/tmp/n4air".into());
-    match airplay::start(&name, &dir, &COUNT) {
+    match airplay::start(&name, &dir, true, &COUNT) {
         Ok(port) => println!("n4air: '{name}' advertising on port {port}"),
         Err(rc) => { eprintln!("n4_start failed: {rc}"); std::process::exit(1) }
     }

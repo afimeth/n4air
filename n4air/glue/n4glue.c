@@ -29,7 +29,14 @@ static void ev(int e) { if (g_cb.conn) g_cb.conn(g_cb.ctx, e); }
 static void cb_conn_init(void *c) { (void)c; ev(1); }
 static void cb_conn_destroy(void *c) { (void)c; ev(2); }
 static void cb_conn_reset(void *c, int r) { (void)c; (void)r; ev(3); }
-static void cb_video_reset(void *c, reset_type_t t) { (void)c; (void)t; ev(3); }
+static void cb_video_reset(void *c, reset_type_t t) {
+    (void)c;
+    if (t == RESET_TYPE_HLS_SHUTDOWN || t == RESET_TYPE_HLS_EOS) {
+        if (g_cb.video_stop) g_cb.video_stop(g_cb.ctx);
+    } else if (t != RESET_TYPE_ON_VIDEO_PLAY) {
+        ev(6);
+    }
+}
 static void cb_video_flush(void *c) { (void)c; ev(4); }
 static void cb_audio_flush(void *c) { (void)c; ev(5); }
 static void cb_noop(void *c) { (void)c; }
@@ -38,12 +45,13 @@ static void cb_fmt(void *c, unsigned char *ct, unsigned short *spf, bool *us, bo
     (void)c; (void)ct; (void)spf; (void)us; (void)im; (void)af;
 }
 static void cb_client(void *c, char *id, char *model, char *name, bool *admit) {
-    (void)c; (void)id; (void)model; (void)name; *admit = true;
+    (void)c; (void)id;
+    *admit = true;
+    if (g_cb.client) g_cb.client(g_cb.ctx, name ? name : "", model ? model : "");
 }
 static void cb_log(void *c, int level, const char *msg) {
     (void)c; if (g_cb.log) g_cb.log(g_cb.ctx, level, msg);
 }
-/* UxPlay calls most callbacks without a NULL check: give every one a safe stub. */
 static double cb_client_volume(void *c) { (void)c; return 0.0; }
 static void cb_buf(void *c, const void *b, int l) { (void)c; (void)b; (void)l; }
 static void cb_dacp_id(void *c, const char *a, const char *b) { (void)c; (void)a; (void)b; }
@@ -53,23 +61,76 @@ static void cb_pin(void *c, char *pin) { (void)c; (void)pin; }
 static void cb_register(void *c, const char *id, const char *pk, const char *name) { (void)c; (void)id; (void)pk; (void)name; }
 static bool cb_check_register(void *c, const char *pk) { (void)c; (void)pk; return true; }
 static const char *cb_passwd(void *c, int *len) { (void)c; *len = 0; return NULL; }
-static void cb_play(void *c, const char *loc, const float pos) { (void)c; (void)loc; (void)pos; }
-static void cb_float(void *c, const float f) { (void)c; (void)f; }
-static void cb_playback(void *c, playback_info_t *p) { (void)c; memset(p, 0, sizeof *p); }
-static float cb_playlist_remove(void *c) { (void)c; return 0.0f; }
+
+static void cb_play(void *c, const char *loc, const float pos) {
+    (void)c;
+    if (g_cb.video_play && loc) g_cb.video_play(g_cb.ctx, loc, pos);
+}
+static void cb_scrub(void *c, const float pos) {
+    (void)c;
+    if (g_cb.video_scrub) g_cb.video_scrub(g_cb.ctx, pos);
+}
+static void cb_rate(void *c, const float rate) {
+    (void)c;
+    if (g_cb.video_rate) g_cb.video_rate(g_cb.ctx, rate);
+}
+static void cb_stop(void *c) {
+    (void)c;
+    if (g_cb.video_stop) g_cb.video_stop(g_cb.ctx);
+}
+static void cb_playback(void *c, playback_info_t *p) {
+    (void)c;
+    memset(p, 0, sizeof *p);
+    double dur = 0.0, pos = 0.0;
+    float rate = 0.0f;
+    bool ready = false, playing = false;
+    if (g_cb.video_playback_info) {
+        g_cb.video_playback_info(g_cb.ctx, &dur, &pos, &rate, &ready, &playing);
+    }
+    if (!playing) {
+        p->duration = -1.0;
+        p->position = -1.0;
+        p->rate = 0.0f;
+        p->ready_to_play = false;
+        p->playback_buffer_empty = true;
+        return;
+    }
+    p->duration = dur;
+    p->position = pos;
+    p->seek_start = 0.0;
+    p->seek_duration = dur;
+    p->rate = rate;
+    p->ready_to_play = ready;
+    p->playback_likely_to_keep_up = ready;
+    p->playback_buffer_empty = !ready;
+    p->playback_buffer_full = ready;
+}
+static float cb_playlist_remove(void *c) {
+    (void)c;
+    double dur = 0.0, pos = 0.0;
+    float rate = 0.0f;
+    bool ready = false, playing = false;
+    if (g_cb.video_playback_info) {
+        g_cb.video_playback_info(g_cb.ctx, &dur, &pos, &rate, &ready, &playing);
+    }
+    if (g_cb.video_rate) g_cb.video_rate(g_cb.ctx, 0.0f);
+    return (float)pos;
+}
 static void cb_profile(void *c, const char **p) { (void)c; *p = NULL; }
 
 int n4_start(const char *name, const uint8_t hw[6], const char *keyfile,
-             int width, int height, int fps, const n4_callbacks *cbs, unsigned short *port_out) {
+             int width, int height, int fps, int allow_h265,
+             const n4_callbacks *cbs, unsigned short *port_out) {
     int err = 0;
     g_cb = *cbs;
     ntp_global_init();
     g_dnssd = dnssd_init(name, (int)strlen(name), (const char *)hw, 6, 0, &err);
     if (err || !g_dnssd) return 10 + err;
-    dnssd_set_airplay_features(g_dnssd, 0, 0);   /* no HLS */
-    dnssd_set_airplay_features(g_dnssd, 4, 0);
-    dnssd_set_airplay_features(g_dnssd, 42, 0);  /* h264 only */
-    dnssd_set_airplay_features(g_dnssd, 27, 1);  /* legacy pairing (uxplay default) */
+    dnssd_set_airplay_features(g_dnssd, 0, 1);               /* AirPlay video supported */
+    dnssd_set_airplay_features(g_dnssd, 3, 0);               /* match UxPlay default */
+    dnssd_set_airplay_features(g_dnssd, 4, 1);               /* HLS supported (YouTube/Safari) */
+    dnssd_set_airplay_features(g_dnssd, 42, allow_h265 ? 1 : 0); /* HEVC when hw decoder exists */
+    dnssd_set_airplay_features(g_dnssd, 27, 0);              /* no PIN pairing (UxPlay default) */
 
     raop_callbacks_t r;
     memset(&r, 0, sizeof r);
@@ -101,9 +162,9 @@ int n4_start(const char *name, const uint8_t hw[6], const char *keyfile,
     r.passwd = cb_passwd;
     r.export_dacp = cb_dacp_id;
     r.on_video_play = cb_play;
-    r.on_video_scrub = cb_float;
-    r.on_video_rate = cb_float;
-    r.on_video_stop = cb_noop;
+    r.on_video_scrub = cb_scrub;
+    r.on_video_rate = cb_rate;
+    r.on_video_stop = cb_stop;
     r.on_video_acquire_playback_info = cb_playback;
     r.on_video_playlist_remove = cb_playlist_remove;
     r.get_custom_profile = cb_profile;
@@ -118,6 +179,8 @@ int n4_start(const char *name, const uint8_t hw[6], const char *keyfile,
     raop_set_plist(g_raop, "height", height);
     raop_set_plist(g_raop, "refreshRate", fps);
     raop_set_plist(g_raop, "maxFPS", fps);
+    raop_set_plist(g_raop, "h265Support", allow_h265 ? 1 : 0);
+    raop_set_plist(g_raop, "hls", 1);
     unsigned short tcp[3] = {0, 0, 0}, udp[3] = {0, 0, 0};
     raop_set_tcp_ports(g_raop, tcp);
     raop_set_udp_ports(g_raop, udp);

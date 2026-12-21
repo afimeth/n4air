@@ -1,4 +1,4 @@
-//! Low-latency H.264 -> Surface decoder on AMediaCodec.
+//! Low-latency H.264 & H.265 (HEVC) -> Surface decoder on AMediaCodec.
 //! Input is fed straight from UxPlay's network thread (Annex-B, SPS/PPS in-band);
 //! a separate thread renders every output buffer the moment it is ready.
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult,
@@ -19,27 +19,34 @@ pub struct Decoder {
     run: Arc<AtomicBool>,
     out: Option<std::thread::JoinHandle<()>>,
     t0: Instant,
+    pub is_h265: bool,
     pub stats: Arc<Stats>,
 }
 
+/// Probe whether this Android device exposes an HEVC (H.265) decoder.
+pub fn supports_hevc() -> bool {
+    MediaCodec::from_decoder_type("video/hevc").is_some()
+}
+
 impl Decoder {
-    pub fn new(window: &NativeWindow, w: i32, h: i32) -> Option<Decoder> {
-        let codec = MediaCodec::from_decoder_type("video/avc")?;
+    pub fn new(window: &NativeWindow, w: i32, h: i32, is_h265: bool) -> Option<Decoder> {
+        let mime = if is_h265 { "video/hevc" } else { "video/avc" };
+        let codec = MediaCodec::from_decoder_type(mime)?;
         let mut f = MediaFormat::new();
-        f.set_str("mime", "video/avc");
+        f.set_str("mime", mime);
         f.set_i32("width", w);
         f.set_i32("height", h);
         f.set_i32("low-latency", 1);              // KEY_LOW_LATENCY (API 30)
-        f.set_i32("priority", 0);                  // realtime
+        f.set_i32("priority", 0);                 // realtime
         f.set_i32("operating-rate", 60);
-        f.set_i32("vendor.low-latency.enable", 1); // Amlogic/Qualcomm style hint, ignored if unknown
-        f.set_i32("max-input-size", 2 * 1024 * 1024);
+        f.set_i32("vendor.low-latency.enable", 1); // Amlogic/Qualcomm hint, ignored if unknown
+        f.set_i32("max-input-size", 4 * 1024 * 1024);
         if let Err(e) = codec.configure(&f, Some(window), MediaCodecDirection::Decoder) {
-            log::error!("codec configure: {e:?}");
+            log::error!("codec configure ({mime}): {e:?}");
             return None;
         }
-        if let Err(e) = codec.start() { log::error!("codec start: {e:?}"); return None; }
-        log::info!("decoder started {w}x{h}");
+        if let Err(e) = codec.start() { log::error!("codec start ({mime}): {e:?}"); return None; }
+        log::info!("decoder started {mime} {w}x{h}");
         let codec = Arc::new(Codec(codec));
         let run = Arc::new(AtomicBool::new(true));
         let stats = Arc::new(Stats { fed: 0.into(), dropped: 0.into(), rendered: 0.into() });
@@ -60,7 +67,7 @@ impl Decoder {
                 }
             }
         }).ok();
-        Some(Decoder { codec, run, out, t0: Instant::now(), stats })
+        Some(Decoder { codec, run, out, t0: Instant::now(), is_h265, stats })
     }
 
     /// Feed one access unit. Never blocks the network thread for long: if the codec
@@ -100,5 +107,5 @@ impl Drop for Decoder {
     }
 }
 
-/// Shared slot: lives while a window is up during a session.
+/// Shared slot: lives while a window is up during an active video session.
 pub static DECODER: Mutex<Option<Decoder>> = Mutex::new(None);
