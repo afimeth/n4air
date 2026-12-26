@@ -3,6 +3,7 @@
 pub mod airplay;
 pub mod audio;
 pub mod decoder;
+pub mod pacer;
 
 #[cfg(target_os = "android")]
 mod app {
@@ -26,6 +27,8 @@ mod app {
     static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
     /// video access units received from the sender
     static RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// video pacing delay for the status line
+    static PACE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static JAVA: OnceLock<(jni::JavaVM, GlobalRef)> = OnceLock::new();
 
     #[derive(Clone, Copy)]
@@ -140,13 +143,13 @@ mod app {
         if let Some(d) = slot.as_ref() {
             let q = std::mem::take(&mut *PENDING.lock().unwrap());
             if !q.is_empty() { log::info!("replaying {} frames since keyframe", q.len()); }
-            for f in &q { d.feed(f); }
+            for f in &q { d.feed(f, None); }
         }
     }
 
     struct Sink;
     impl airplay::Sink for Sink {
-        fn video(&self, data: &[u8], _n: i32, is_h265: bool, _t: u64) {
+        fn video(&self, data: &[u8], _n: i32, is_h265: bool, capture_ns: u64) {
             RX.fetch_add(1, Relaxed);
             if !SESSION_ACTIVE.swap(true, Relaxed) { notify_session(1, "AirPlay Mirroring"); }
             let was_active = MIRROR_ACTIVE.swap(true, Relaxed);
@@ -166,7 +169,7 @@ mod app {
                 if win.is_some() { open_decoder(&mut slot, win.as_ref()); }
             }
             if let Some(d) = slot.as_ref() {
-                d.feed(data);
+                d.feed(data, Some(capture_ns));
                 return;
             }
             drop(slot);
@@ -321,6 +324,7 @@ mod app {
             let secs = t.elapsed().as_secs_f32();
             let v = DECODER.lock().unwrap().as_ref().map(|d| {
                 use std::sync::atomic::Ordering::Relaxed as R;
+                PACE_US.store(d.stats.delay_us.load(R), R);
                 (d.stats.fed.load(R), d.stats.rendered.load(R), d.stats.dropped.load(R))
             });
             let (pk, gi, dr, go) = audio::take_probe();
@@ -330,8 +334,8 @@ mod app {
                 " | audio ring {ms}/{tgt} ms, underruns {u}, trims {t} | in {:.0} pkt/s maxgap {gi} ms, in-drops {dr}, out maxgap {go} ms, lost-skipped {}",
                 pk as f32 / secs, audio::holes_skipped())).unwrap_or_default();
             let rx = RX.load(Relaxed);
-            log::info!("video rx {:.1}/s, shown {:.1} fps, dropped {}{a}", rx.saturating_sub(last_rx) as f32 / secs,
-                       now.1.saturating_sub(last.1) as f32 / secs, now.2.saturating_sub(last.2));
+            log::info!("video rx {:.1}/s, decoded {:.1} fps, dropped {}, pacing {} ms{a}", rx.saturating_sub(last_rx) as f32 / secs,
+                       now.1.saturating_sub(last.1) as f32 / secs, now.2.saturating_sub(last.2), PACE_US.load(Relaxed) / 1000);
             last_rx = rx;
             last = now;
         }
