@@ -32,7 +32,7 @@ The box appears as its model name. To set your own name, use `N4AIR_NAME`, or bu
 
 ## Build
 
-You need the Android SDK with an NDK (tested with r30), build-tools and a platform jar. You also need a Rust toolchain with the `armv7-linux-androideabi` target, plus `cmake`, `make`, `perl`, `curl` and `git`.
+You need the Android SDK with an NDK (tested with r30), build-tools and a platform jar. You also need Rust 1.101 or newer with the `armv7-linux-androideabi` target, plus `cmake`, `make`, `perl`, `curl` and `git`.
 
 ```sh
 rustup target add armv7-linux-androideabi

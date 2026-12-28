@@ -11,8 +11,10 @@ sha256sum -c <<'SUMS'
 SUMS
 [ -f "$PREFIX/lib/libcrypto.a" ] || {
   rm -rf openssl-3.5.4 && tar xzf openssl.tar.gz && cd openssl-3.5.4
-  ./Configure android-arm -D__ANDROID_API__="$API" no-shared no-tests no-docs --prefix="$PREFIX"
-  make -j"$(nproc)" && make install_sw && cd ..
+  # OpenSSL compiles its install prefix into libcrypto, so give it a neutral one and stage the files.
+  ./Configure android-arm -D__ANDROID_API__="$API" no-shared no-tests no-docs \
+    --prefix=/usr/local --openssldir=/usr/local/ssl --libdir=lib
+  make -j"$(nproc)" && make install_sw DESTDIR="$PWD/stage" && cp -a stage/usr/local/. "$PREFIX/" && cd ..
 }
 [ -f "$PREFIX/lib/libplist-2.0.a" ] || {
   rm -rf libplist-2.7.0 && tar xjf plist.tar.bz2 && cd libplist-2.7.0
