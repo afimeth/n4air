@@ -13,7 +13,7 @@ static n4_callbacks g_cb;
 
 static void cb_video(void *c, raop_ntp_t *n, video_decode_struct *d) {
     (void)c; (void)n;
-    if (g_cb.video) g_cb.video(g_cb.ctx, d->data, d->data_len, d->nal_count, d->is_h265, d->ntp_time_local);
+    if (g_cb.video) g_cb.video(g_cb.ctx, d->data, d->data_len, d->nal_count, d->is_h265, d->ntp_time_remote);
 }
 static void cb_audio(void *c, raop_ntp_t *n, audio_decode_struct *d) {
     (void)c; (void)n;

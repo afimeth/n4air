@@ -25,7 +25,8 @@ extern "C" {
 
 /// Plain-Rust event handler; the C side calls it from UxPlay's network threads.
 pub trait Sink: Sync + 'static {
-    fn video(&self, data: &[u8], nal_count: i32, is_h265: bool, ntp_local: u64);
+    /// `capture_ns`: the sender's clock when the frame was captured.
+    fn video(&self, data: &[u8], nal_count: i32, is_h265: bool, capture_ns: u64);
     fn audio(&self, _data: &[u8], _ct: u8, _ntp_local: u64) {}
     fn video_size(&self, _codec: i32, _w: i32, _h: i32) {}
     fn conn(&self, _event: i32) {}

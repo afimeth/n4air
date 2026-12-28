@@ -5,7 +5,7 @@
 #include <stdbool.h>
 typedef struct {
     void *ctx;
-    void (*video)(void *ctx, const uint8_t *data, int len, int nal_count, bool is_h265, uint64_t ntp_local);
+    void (*video)(void *ctx, const uint8_t *data, int len, int nal_count, bool is_h265, uint64_t ntp_remote);
     void (*audio)(void *ctx, const uint8_t *data, int len, uint8_t ct, uint64_t ntp_local);
     void (*video_size)(void *ctx, int codec, int width, int height);
     void (*conn)(void *ctx, int event); /* 1=init 2=destroy 3=reset 4=video_flush 5=audio_flush 6=video_reset */
